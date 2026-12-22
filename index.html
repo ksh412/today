@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="description" content="둘이 같이 쓰는 일정과 할 일">
+<meta name="theme-color" content="#ffffff">
+<meta name="color-scheme" content="only light">
+<meta name="format-detection" content="telephone=no">
+<link rel="preload" href="fonts/SUIT-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preconnect" href="https://script.google.com">
+<link rel="preconnect" href="https://script.googleusercontent.com">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="하루하루">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<title>하루하루</title>
+<style id="boot-style">
+html, body { margin: 0; min-height: 100%; background: #ffffff; color: #25282c; }
+#boot { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 24px; text-align: center;
+  font: 500 15px/1.5 -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; color: #62676d; }
+#boot .mark { display: flex; align-items: flex-end; gap: 5px; height: 34px; }
+#boot .mark i { width: 18px; border-radius: 2px; background: #25282c; animation: boot-breathe 1.4s ease-in-out infinite; }
+#boot .mark i:nth-child(1) { height: 14px; } #boot .mark i:nth-child(2) { height: 34px; animation-delay: 0.15s; } #boot .mark i:nth-child(3) { height: 22px; animation-delay: 0.3s; }
+#boot button { font: inherit; font-weight: 600; color: #ffffff; background: #25282c; border: 0; border-radius: 12px; padding: 11px 24px; }
+@keyframes boot-breathe { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
+@media (prefers-reduced-motion: reduce) { #boot .mark i { animation: none; } }
+</style>
+</head>
+<body>
+<div id="boot" role="status"><div class="mark"><i></i><i></i><i></i></div><p id="boot-msg">여는 중</p><button id="boot-retry" type="button" hidden>다시 시도</button></div>
+
+<script src="config.js"></script>
+<script>
+/*
+ * 하루하루 껍데기
+ * 앱의 화면은 구글 Apps Script에서 가져와요. 이 파일은 거의 고칠 일이 없어요.
+ *  - 폰에 저장해 둔 앱을 먼저 열고, 뒤에서 새 버전이 있는지 확인해요.
+ *  - 새 버전이 생기면 저장해 두고, 쓰고 있지 않을 때는 바로 바꿔요. 아니면 다음에 열 때 바뀌어요.
+ *  - 새 버전에 문제가 있으면 마지막으로 잘 열렸던 버전으로 돌아가요.
+ */
+(function () {
+  "use strict";
+  var API = String((window.HARU_CONFIG || {}).apiUrl || "").trim();
+  var K_LATEST = "haru.app.latest", K_GOOD = "haru.app.good";
+  var mountedVersion = null, lastCheck = 0;
+  var BOOT = '<div id="boot" role="status"><div class="mark"><i></i><i></i><i></i></div><p id="boot-msg"></p><button id="boot-retry" type="button" hidden>다시 시도</button></div>';
+
+  function $(id) { return document.getElementById(id); }
+  function read(k) {
+    try { var o = JSON.parse(localStorage.getItem(k)); return o && typeof o.html === "string" && o.html && o.version ? o : null; } catch (e) { return null; }
+  }
+  function write(k, o) { try { localStorage.setItem(k, JSON.stringify(o)); return true; } catch (e) { return false; } }
+  function bootStyle(on) { var s = $("boot-style"); if (s) s.media = on ? "all" : "not all"; }
+
+  function showBoot(msg, retry) {
+    if (!$("boot")) { document.body.innerHTML = BOOT; }
+    bootStyle(true);
+    $("boot-msg").textContent = msg;
+    var b = $("boot-retry"); b.hidden = !retry; b.onclick = function () { location.reload(); };
+  }
+
+  // 받아 온 앱을 화면에 올려요. 앱이 끝까지 시작됐는지(window.__haru)로 성공을 판단해요.
+  function mount(bundle) {
+    var d = new DOMParser().parseFromString(bundle.html, "text/html");
+    Array.prototype.forEach.call(document.querySelectorAll("[data-haru-app]"), function (n) { n.parentNode.removeChild(n); });
+    Array.prototype.forEach.call(d.head.querySelectorAll("style, link"), function (n) {
+      var c = document.importNode(n, true); c.setAttribute("data-haru-app", ""); document.head.appendChild(c);
+    });
+    var codes = [];
+    Array.prototype.forEach.call(d.body.querySelectorAll("script"), function (s) { codes.push(s.textContent); s.parentNode.removeChild(s); });
+    bootStyle(false);
+    document.body.innerHTML = "";
+    while (d.body.firstChild) document.body.appendChild(document.adoptNode(d.body.firstChild));
+    try { delete window.__haru; } catch (e) { window.__haru = undefined; }
+    codes.forEach(function (c) { var s = document.createElement("script"); s.textContent = c; document.body.appendChild(s); });
+    return !!window.__haru;
+  }
+
+  function mountBest(latest, good) {
+    if (latest && mount(latest)) {
+      mountedVersion = latest.version;
+      if (!good || good.version !== latest.version) write(K_GOOD, latest);
+      return true;
+    }
+    if (good && (!latest || good.version !== latest.version) && mount(good)) { mountedVersion = good.version; return true; }
+    return false;
+  }
+
+  function fetchApp(knownVersion) {
+    var url = API + (API.indexOf("?") < 0 ? "?" : "&") + "action=app" + (knownVersion ? "&v=" + encodeURIComponent(knownVersion) : "");
+    var ctl = "AbortController" in window ? new AbortController() : null;
+    var timer = ctl ? setTimeout(function () { ctl.abort(); }, 25000) : 0;
+    return fetch(url, { cache: "no-store", signal: ctl ? ctl.signal : undefined })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        clearTimeout(timer);
+        if (!j || !j.ok) throw new Error("bad");
+        if (j.same) return { same: true };
+        if (typeof j.html !== "string" || !j.version || j.html.indexOf("__haru") < 0) throw new Error("bad");
+        return { version: String(j.version), html: j.html };
+      }, function (e) { clearTimeout(timer); throw e; });
+  }
+
+  function appIdle() {
+    try { var a = window.__haru; return !!a && typeof a.idle === "function" && a.idle(); } catch (e) { return false; }
+  }
+  function mayReload(v) {
+    try { if (sessionStorage.getItem("haru.reloaded") === v) return false; sessionStorage.setItem("haru.reloaded", v); } catch (e) {}
+    return true;
+  }
+
+  // 새 버전이 있는지 확인해요
+  function check(force) {
+    var now = Date.now();
+    if (!force && now - lastCheck < 5 * 60 * 1000) return;
+    lastCheck = now;
+    var cur = read(K_LATEST);
+    fetchApp(cur && cur.version).then(function (r) {
+      if (r.same) return;
+      if (!write(K_LATEST, r)) return;
+      if (mountedVersion !== r.version && appIdle() && mayReload(r.version)) location.reload();
+    }).catch(function () {});
+  }
+
+  function firstLoad() {
+    showBoot("여는 중", false);
+    var slow = setTimeout(function () { showBoot("연결 확인 중", false); }, 7000);
+    fetchApp(null).then(function (r) {
+      clearTimeout(slow);
+      write(K_LATEST, r);
+      if (!mountBest(r, null)) throw new Error("mount");
+    }).catch(function () {
+      clearTimeout(slow);
+      showBoot("연결 안 됨", true);
+    });
+  }
+
+  function start() {
+    if (!API) { showBoot("config.js 주소 필요", false); return; }
+    var latest = read(K_LATEST), good = read(K_GOOD);
+    if (latest || good) {
+      // 내용 받아 오기(앱 안에서)가 먼저 가도록, 앱 업데이트 확인은 조금 뒤에 해요
+      if (mountBest(latest, good)) setTimeout(function () { check(true); }, 2500); else firstLoad();
+    } else {
+      firstLoad();
+    }
+    document.addEventListener("visibilitychange", function () { if (document.visibilityState === "visible") check(false); });
+    window.addEventListener("online", function () { check(true); });
+  }
+
+  if ("serviceWorker" in navigator && location.protocol === "https:" && !/claude/.test(location.hostname)) {
+    window.addEventListener("load", function () { navigator.serviceWorker.register("sw.js").catch(function () {}); });
+  }
+  setTimeout(start, 0);
+})();
+</script>
+</body>
+</html>
